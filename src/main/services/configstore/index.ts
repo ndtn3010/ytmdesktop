@@ -1,7 +1,7 @@
 import Conf from "conf";
 import { app, ipcMain } from "electron";
 import log from "electron-log";
-import { StoreSchema, TrayIconStyle } from "~shared/store/schema";
+import { DiscordListenButton, DiscordStatusDisplay, StoreSchema, TrayIconStyle } from "~shared/store/schema";
 import { DependencyConstructor, Paths, ValueAtPath } from "~shared/types";
 import Service from "../service";
 import AppWindowManager from "../windowmanager";
@@ -52,9 +52,17 @@ export default class ConfigStore extends Service {
           companionServerEnabled: false,
           companionServerAuthTokens: null,
           companionServerCORSWildcardEnabled: true,
-          discordPresenceEnabled: false,
+          discordPresenceEnabled: true,
           lastFMEnabled: false,
           enhancedMediaServiceEnabled: true
+        },
+        discordPresence: {
+          statusDisplay: DiscordStatusDisplay.SongTitle,
+          showWhenPaused: true,
+          clearAfterPausedMinutes: 5,
+          hideDuringAds: true,
+          listenButton: DiscordListenButton.YouTubeMusic,
+          artistButton: true
         },
         shortcuts: {
           playPause: "",

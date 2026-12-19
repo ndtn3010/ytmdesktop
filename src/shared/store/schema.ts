@@ -4,6 +4,19 @@ export enum TrayIconStyle {
   Black = 2
 }
 
+// Which activity field Discord shows next to "Listening to" in the member list
+export enum DiscordStatusDisplay {
+  AppName = 0,
+  Artist = 1,
+  SongTitle = 2
+}
+
+export enum DiscordListenButton {
+  YouTubeMusic = 0,
+  YTMDesktop = 1,
+  Hidden = 2
+}
+
 export type StoreSchema = {
   metadata: {
     version: 1;
@@ -37,6 +50,14 @@ export type StoreSchema = {
     discordPresenceEnabled: boolean;
     lastFMEnabled: boolean;
     enhancedMediaServiceEnabled: boolean;
+  };
+  discordPresence: {
+    statusDisplay: DiscordStatusDisplay;
+    showWhenPaused: boolean;
+    clearAfterPausedMinutes: number;
+    hideDuringAds: boolean;
+    listenButton: DiscordListenButton;
+    artistButton: boolean;
   };
   shortcuts: {
     playPause: string;

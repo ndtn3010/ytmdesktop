@@ -95,6 +95,16 @@ export default class DiscordClient extends EventEmitter {
                 break;
               }
 
+              case OPCode.FRAME: {
+                const frame = json as { cmd?: string; evt?: string; data?: { message?: string } };
+                if (frame.cmd === "DISPATCH" && frame.evt === "READY") {
+                  this.emit("ready");
+                } else if (frame.evt === "ERROR") {
+                  log.warn("dipc: discord returned an error", frame.data?.message);
+                }
+                break;
+              }
+
               default: {
                 break;
               }

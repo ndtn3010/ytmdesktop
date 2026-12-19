@@ -1,53 +1,37 @@
 import PlayerStateStore from "../../services/playerstatestore";
+import ConfigStore from "../../services/configstore";
 import DiscordClient from "./minimal-discord-client";
 import log from "electron-log";
-import { DiscordActivityType } from "./minimal-discord-client/types";
+import { DiscordActivity, DiscordActivityStatusDisplayType, DiscordActivityType } from "./minimal-discord-client/types";
 import Integration from "../integration";
 import MemoryStore from "../../services/memorystore";
-import { MemoryStoreSchema } from "~shared/store/schema";
-import { PlayerState, Thumbnail, VideoDetails, VideoState } from "~shared/playerstatestore/types";
+import { DiscordListenButton, DiscordStatusDisplay, MemoryStoreSchema, StoreSchema } from "~shared/store/schema";
+import { PlayerState, Thumbnail, VideoState } from "~shared/playerstatestore/types";
 
 const DISCORD_CLIENT_ID = "1143202598460076053";
 
-function getHighestResThumbnail(thumbnails: Thumbnail[]): string {
-  return thumbnails.reduce(
-    (accumulator, current) => (current.height * current.width <= accumulator.height * accumulator.width ? accumulator : current),
-    thumbnails[0]
-  ).url;
+const DEFAULT_SETTINGS: StoreSchema["discordPresence"] = {
+  statusDisplay: DiscordStatusDisplay.SongTitle,
+  showWhenPaused: true,
+  clearAfterPausedMinutes: 5,
+  hideDuringAds: true,
+  listenButton: DiscordListenButton.YouTubeMusic,
+  artistButton: true
+};
+
+function getHighestResThumbnail(thumbnails: Thumbnail[] | undefined): string | null {
+  if (!thumbnails || thumbnails.length === 0) return null;
+  const best = thumbnails.reduce((acc, cur) => (cur.height * cur.width > acc.height * acc.width ? cur : acc));
+  // Discord rejects asset URLs longer than 256 characters
+  return best.url && best.url.length <= 256 ? best.url : null;
 }
 
-function getSmallImageKey(state: VideoState) {
-  // Developer Note:
-  // You can add "-invert" to the end of the image key to invert (Black with White Border)
-  switch (state) {
-    case VideoState.Playing: {
-      return "play-border";
-    }
-    default: {
-      return "pause-border";
-    }
-  }
-}
-
-function getSmallImageText(state: VideoState) {
-  switch (state) {
-    case VideoState.Playing: {
-      return "Playing";
-    }
-    default: {
-      return "Paused";
-    }
-  }
-}
-
-function stringLimit(str: string, limit: number, minimum: number) {
-  if (str.length > limit) {
-    return str.substring(0, limit - 3).trim() + "...";
-  }
-  if (str.length < minimum) {
-    return str.padEnd(minimum, "​"); // There's a zero width space here
-  }
-  return str;
+// Discord rejects strings shorter than 2 or longer than 128 characters
+function stringLimit(str: string | null | undefined, limit = 128): string | undefined {
+  const text = (str ?? "").trim();
+  if (!text) return undefined;
+  if (text.length > limit) return text.substring(0, limit - 3).trim() + "...";
+  return text.length < 2 ? text.padEnd(2, "\u200b") : text;
 }
 
 export default class DiscordPresence extends Integration {
@@ -57,85 +41,122 @@ export default class DiscordPresence extends Integration {
 
   private discordClient: DiscordClient | null = null;
   private ready = false;
-  private activityDebounceTimeout: NodeJS.Timeout | string | number | undefined = undefined;
-  private pauseTimeout: NodeJS.Timeout | string | number | undefined = undefined;
-  private connectionRetryTimeout: NodeJS.Timeout | string | number | undefined = undefined;
+  private activityDebounceTimeout: NodeJS.Timeout | undefined = undefined;
+  private pauseTimeout: NodeJS.Timeout | undefined = undefined;
+  private connectionRetryTimeout: NodeJS.Timeout | undefined = undefined;
   private stateCallback: ((event: PlayerState) => void) | null = null;
+  private unsubscribeSettings: (() => void) | null = null;
 
-  private videoState: VideoState = VideoState.Unknown;
-  private videoDetails: VideoDetails | null = null;
-  private progress: number = 0;
+  private lastState: PlayerState | null = null;
+  private lastActivityKey: string | null = null;
+  private lastActivityEnd = 0;
+  private clearedForIdle = false;
 
   private connectionRetries: number = 0;
 
-  private updateActivity() {
-    if (this.activityDebounceTimeout) return;
-    this.activityDebounceTimeout = setTimeout(() => {
-      if (!this.videoDetails) {
-        this.discordClient?.clearActivity();
-        return;
+  private get settings(): StoreSchema["discordPresence"] {
+    const stored = this.getService(ConfigStore).get("discordPresence");
+    return { ...DEFAULT_SETTINGS, ...stored };
+  }
+
+  private buildActivity(state: PlayerState | null): DiscordActivity | null {
+    const settings = this.settings;
+    const video = state?.videoDetails;
+    if (!state || !video) return null;
+    if (settings.hideDuringAds && state.adPlaying) return null;
+
+    const playing = state.trackState === VideoState.Playing || state.trackState === VideoState.Buffering;
+    if (!playing && !settings.showWhenPaused) return null;
+
+    const { title, author, album, id, thumbnails, durationSeconds, channelId, albumId, isLive } = video;
+
+    const activity: DiscordActivity = {
+      type: DiscordActivityType.Listening,
+      status_display_type: settings.statusDisplay as number as DiscordActivityStatusDisplayType,
+      details: stringLimit(title),
+      details_url: `https://music.youtube.com/watch?v=${id}`,
+      state: stringLimit(author),
+      state_url: channelId ? `https://music.youtube.com/channel/${channelId}` : undefined,
+      assets: {
+        large_image: getHighestResThumbnail(thumbnails) ?? "ytmd-logo",
+        large_text: stringLimit(album),
+        large_url: albumId ? `https://music.youtube.com/browse/${albumId}` : undefined,
+        small_image: playing ? "play-border" : "pause-border",
+        small_text: playing ? "Playing" : "Paused"
+      },
+      instance: false
+    };
+
+    if (playing) {
+      const now = Date.now();
+      const progress = Math.max(0, state.videoProgress);
+      activity.timestamps = { start: Math.round(now - progress * 1000) };
+      if (!isLive && durationSeconds > 0) {
+        activity.timestamps.end = Math.round(now + Math.max(0, durationSeconds - progress) * 1000);
       }
-      const { title, author, album, id, thumbnails, durationSeconds, channelId, albumId } = this.videoDetails;
-      const thumbnail = getHighestResThumbnail(thumbnails);
-      this.discordClient?.setActivity({
-        type: DiscordActivityType.Listening,
-        status_display_type: 1,
-        details: stringLimit(title, 128, 2),
-        details_url: `https://music.youtube.com/watch?v=${id}`,
-        state: stringLimit(author, 128, 2),
-        state_url: `https://music.youtube.com/channel/${channelId}`,
-        timestamps: {
-          start: this.videoState === VideoState.Playing ? Date.now() - this.progress * 1000 : undefined,
-          end: this.videoState === VideoState.Playing ? Date.now() + (durationSeconds - this.progress) * 1000 : undefined
-        },
-        assets: {
-          large_image: (thumbnail?.length ?? 0) <= 256 ? thumbnail : "ytmd-logo",
-          large_text: album ? stringLimit(album, 128, 2) : undefined,
-          large_url: albumId ? `https://music.youtube.com/browse/${albumId}` : undefined,
-          small_image: getSmallImageKey(this.videoState),
-          small_text: getSmallImageText(this.videoState)
-        },
-        instance: false,
-        buttons: [
-          {
-            label: "Play on YTMDesktop",
-            url: `ytmd://play/${id}`
-          }
-        ]
-      });
+    }
+
+    const buttons: DiscordActivity["buttons"] = [];
+    if (settings.listenButton === DiscordListenButton.YouTubeMusic) {
+      buttons.push({ label: "Listen on YouTube Music", url: `https://music.youtube.com/watch?v=${id}` });
+    } else if (settings.listenButton === DiscordListenButton.YTMDesktop) {
+      buttons.push({ label: "Play on YTMDesktop", url: `ytmd://play/${id}` });
+    }
+    if (settings.artistButton && channelId) {
+      buttons.push({ label: "View artist", url: `https://music.youtube.com/channel/${channelId}` });
+    }
+    if (buttons.length > 0) activity.buttons = buttons;
+
+    return activity;
+  }
+
+  private sendActivity(activity: DiscordActivity | null) {
+    if (!this.ready || !this.discordClient) return;
+    if (activity) this.discordClient.setActivity(activity);
+    else this.discordClient.clearActivity();
+  }
+
+  // YTMDesktop emits state roughly every second while playing. Only push to
+  // Discord when something visible changed or the user seeked.
+  private refresh(force = false) {
+    const activity = this.buildActivity(this.lastState);
+    const playing = Boolean(activity?.timestamps);
+    const key = activity ? JSON.stringify({ ...activity, timestamps: undefined }) : "none";
+    const end = activity?.timestamps?.end ?? activity?.timestamps?.start ?? 0;
+    const seeked = playing && Math.abs(end - this.lastActivityEnd) > 2000;
+
+    if (!force && key === this.lastActivityKey && !seeked) return;
+    const keyChanged = key !== this.lastActivityKey;
+    this.lastActivityKey = key;
+    this.lastActivityEnd = end;
+
+    if (keyChanged) {
+      this.clearedForIdle = false;
+      clearTimeout(this.pauseTimeout);
+      this.pauseTimeout = undefined;
+      const minutes = this.settings.clearAfterPausedMinutes;
+      if (activity && !playing && minutes > 0) {
+        this.pauseTimeout = setTimeout(() => {
+          this.pauseTimeout = undefined;
+          this.clearedForIdle = true;
+          this.sendActivity(null);
+        }, minutes * 60 * 1000);
+      }
+    }
+    if (this.clearedForIdle) return;
+
+    clearTimeout(this.activityDebounceTimeout);
+    this.activityDebounceTimeout = setTimeout(() => {
       this.activityDebounceTimeout = undefined;
-    }, 1000);
+      this.sendActivity(activity);
+    }, 500);
   }
 
   private playerStateChanged(state: PlayerState) {
-    if (!this.ready) return;
-
-    const { videoDetails, videoProgress, trackState, hasFullMetadata } = state;
-    if (!videoDetails) {
-      this.discordClient?.clearActivity();
-      return;
-    }
-    const oldState = this.videoState ?? null;
-    const oldId = this.videoDetails?.id ?? null;
-    const oldProgress = this.progress ?? null;
-    this.videoState = trackState;
-    this.videoDetails = videoDetails;
-    this.progress = Math.floor(videoProgress);
-    if (
-      hasFullMetadata &&
-      (oldState !== this.videoState || oldId !== this.videoDetails.id || Math.abs(this.progress - oldProgress) > 1 || oldProgress > this.progress)
-    ) {
-      this.updateActivity();
-    }
-
-    clearTimeout(this.pauseTimeout);
-    this.pauseTimeout = undefined;
-    if (state.trackState == VideoState.Playing) return;
-    this.pauseTimeout = setTimeout(() => {
-      if (!this.discordClient && !this.ready) return;
-      this.discordClient?.clearActivity();
-      this.pauseTimeout = undefined;
-    }, 30 * 1000);
+    // Wait for full metadata so the first push already has album and thumbnails
+    if (state.videoDetails && !state.hasFullMetadata) return;
+    this.lastState = state;
+    this.refresh();
   }
 
   private retryDiscordConnection() {
@@ -163,10 +184,14 @@ export default class DiscordPresence extends Integration {
     this.discordClient = new DiscordClient(DISCORD_CLIENT_ID);
 
     this.discordClient.on("connect", () => {
-      this.ready = true;
       this.connectionRetries = 0;
       const memoryStore = this.getService(MemoryStore<MemoryStoreSchema>);
       memoryStore.set("discordPresenceConnectionFailed", false);
+    });
+    this.discordClient.on("ready", () => {
+      log.info("Discord presence ready");
+      this.ready = true;
+      this.refresh(true);
     });
     this.discordClient.on("close", () => {
       log.info("Discord connection closed");
@@ -174,12 +199,16 @@ export default class DiscordPresence extends Integration {
       this.retryDiscordConnection();
     });
     this.discordClient.connect().catch(() => this.retryDiscordConnection());
-    this.stateCallback = event => {
-      this.playerStateChanged(event);
-    };
 
+    this.stateCallback = event => this.playerStateChanged(event);
     const playerStateStore = this.getService(PlayerStateStore);
     playerStateStore.on("state-changed", this.stateCallback);
+    this.lastState = playerStateStore.getState();
+
+    this.unsubscribeSettings = this.getService(ConfigStore).onDidChange("discordPresence", () => {
+      this.lastActivityKey = null;
+      this.refresh(true);
+    });
   }
 
   public onDisabled(): void {
@@ -193,9 +222,14 @@ export default class DiscordPresence extends Integration {
     this.activityDebounceTimeout = this.pauseTimeout = this.connectionRetryTimeout = undefined;
 
     if (this.stateCallback) {
-      const playerStateStore = this.getService(PlayerStateStore);
-      playerStateStore.off("state-changed", this.stateCallback);
+      this.getService(PlayerStateStore).off("state-changed", this.stateCallback);
+      this.stateCallback = null;
     }
+    this.unsubscribeSettings?.();
+    this.unsubscribeSettings = null;
+    this.lastState = null;
+    this.lastActivityKey = null;
+    this.clearedForIdle = false;
 
     if (!this.discordClient) return;
     this.ready = false;

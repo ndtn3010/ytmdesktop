@@ -2,7 +2,7 @@
 import { ref } from "vue";
 import KeybindInput from "../../components/KeybindInput.vue";
 import YTMDSetting from "../../components/YTMDSetting.vue";
-import { StoreSchema, TrayIconStyle } from "~shared/store/schema";
+import { DiscordListenButton, DiscordStatusDisplay, StoreSchema, TrayIconStyle } from "~shared/store/schema";
 import { AuthToken } from "~shared/integrations/companion-server/types";
 import logo from "~assets/icons/ytmd.png";
 
@@ -37,6 +37,7 @@ const playback: StoreSchema["playback"] = await store.get("playback");
 const integrations: StoreSchema["integrations"] = await store.get("integrations");
 const shortcuts: StoreSchema["shortcuts"] = await store.get("shortcuts");
 const lastFM: StoreSchema["lastfm"] = await store.get("lastfm");
+const discordPresence: StoreSchema["discordPresence"] = await store.get("discordPresence");
 
 const disableHardwareAcceleration = ref<boolean>(general.disableHardwareAcceleration);
 const hideToTrayOnClose = ref<boolean>(general.hideToTrayOnClose);
@@ -64,6 +65,13 @@ const companionServerCORSWildcardEnabled = ref<boolean>(integrations.companionSe
 const discordPresenceEnabled = ref<boolean>(integrations.discordPresenceEnabled);
 const lastFMEnabled = ref<boolean>(integrations.lastFMEnabled);
 const enhancedMediaServiceEnabled = ref<boolean>(integrations.enhancedMediaServiceEnabled);
+
+const discordStatusDisplay = ref<number>(discordPresence.statusDisplay);
+const discordShowWhenPaused = ref<boolean>(discordPresence.showWhenPaused);
+const discordClearAfterPausedMinutes = ref<number>(discordPresence.clearAfterPausedMinutes);
+const discordHideDuringAds = ref<boolean>(discordPresence.hideDuringAds);
+const discordListenButton = ref<number>(discordPresence.listenButton);
+const discordArtistButton = ref<boolean>(discordPresence.artistButton);
 
 const shortcutPlayPause = ref<string>(shortcuts.playPause);
 const shortcutNext = ref<string>(shortcuts.next);
@@ -108,6 +116,13 @@ store.onDidAnyChange(async newState => {
   lastFMSessionKey.value = newState.lastfm.sessionKey;
   scrobblePercent.value = newState.lastfm.scrobblePercent;
   enhancedMediaServiceEnabled.value = newState.integrations.enhancedMediaServiceEnabled;
+
+  discordStatusDisplay.value = newState.discordPresence.statusDisplay;
+  discordShowWhenPaused.value = newState.discordPresence.showWhenPaused;
+  discordClearAfterPausedMinutes.value = newState.discordPresence.clearAfterPausedMinutes;
+  discordHideDuringAds.value = newState.discordPresence.hideDuringAds;
+  discordListenButton.value = newState.discordPresence.listenButton;
+  discordArtistButton.value = newState.discordPresence.artistButton;
 
   shortcutPlayPause.value = newState.shortcuts.playPause;
   shortcutNext.value = newState.shortcuts.next;
@@ -195,6 +210,15 @@ async function settingsChanged() {
   store.set("integrations.lastFMEnabled", lastFMEnabled.value);
   store.set("lastfm.scrobblePercent", scrobblePercent.value);
   store.set("integrations.enhancedMediaServiceEnabled", enhancedMediaServiceEnabled.value);
+
+  store.set("discordPresence", {
+    statusDisplay: discordStatusDisplay.value,
+    showWhenPaused: discordShowWhenPaused.value,
+    clearAfterPausedMinutes: Number(discordClearAfterPausedMinutes.value),
+    hideDuringAds: discordHideDuringAds.value,
+    listenButton: discordListenButton.value,
+    artistButton: discordArtistButton.value
+  });
 
   store.set("shortcuts.playPause", shortcutPlayPause.value);
   store.set("shortcuts.next", shortcutNext.value);
@@ -550,6 +574,67 @@ function stepLastFMAuth() {
               Retry
             </button>
           </div>
+          <template v-if="discordPresenceEnabled">
+            <YTMDSetting
+              v-model="discordStatusDisplay"
+              :options-map="{
+                [DiscordStatusDisplay.AppName]: 'App name',
+                [DiscordStatusDisplay.Artist]: 'Artist',
+                [DiscordStatusDisplay.SongTitle]: 'Song title'
+              }"
+              type="select"
+              indented
+              name="Status text"
+              description="What Discord shows after &quot;Listening to&quot; in the member list"
+              @change="settingsChanged"
+            />
+            <YTMDSetting
+              v-model="discordShowWhenPaused"
+              type="checkbox"
+              indented
+              name="Show presence while paused"
+              @change="settingsChanged"
+            />
+            <YTMDSetting
+              v-if="discordShowWhenPaused"
+              v-model="discordClearAfterPausedMinutes"
+              type="range"
+              indented
+              name="Clear presence after paused (minutes)"
+              description="0 keeps the paused presence until playback resumes"
+              min="0"
+              max="30"
+              step="1"
+              @change="settingsChanged"
+            />
+            <YTMDSetting
+              v-model="discordHideDuringAds"
+              type="checkbox"
+              indented
+              name="Hide presence during ads"
+              @change="settingsChanged"
+            />
+            <YTMDSetting
+              v-model="discordListenButton"
+              :options-map="{
+                [DiscordListenButton.YouTubeMusic]: 'YouTube Music link',
+                [DiscordListenButton.YTMDesktop]: 'YTMDesktop link',
+                [DiscordListenButton.Hidden]: 'Hidden'
+              }"
+              type="select"
+              indented
+              name="Listen button"
+              description="YouTube Music links open for anyone, YTMDesktop links only for people with the app"
+              @change="settingsChanged"
+            />
+            <YTMDSetting
+              v-model="discordArtistButton"
+              type="checkbox"
+              indented
+              name="Show artist button"
+              @change="settingsChanged"
+            />
+          </template>
           <YTMDSetting
             v-model="lastFMEnabled"
             type="checkbox"
